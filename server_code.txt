@@ -1,0 +1,95 @@
+'use strict';
+const http = require('http');
+const { WebSocketServer } = require('ws');
+const crypto = require('crypto');
+
+const PORT = Number(process.env.PORT || 2567);
+const MAX_PLAYERS = 4;
+const rooms = new Map();
+const server = http.createServer((req, res) => {
+  if (req.url === '/health') {
+    res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
+    res.end(JSON.stringify({ ok: true, game: 'Medieval Survival', rooms: rooms.size }));
+    return;
+  }
+  res.writeHead(200, { 'content-type': 'text/plain; charset=utf-8' });
+  res.end('Medieval Survival multiplayer server is running.');
+});
+const wss = new WebSocketServer({ server, maxPayload: 2048 });
+
+function safeName(value) {
+  return String(value || 'Oyunçu').replace(/[<>\u0000-\u001f]/g, '').trim().slice(0, 24) || 'Oyunçu';
+}
+function publicPlayer(p) {
+  return { id: p.id, name: p.name, x: p.x, z: p.z, rot: p.rot };
+}
+function send(ws, data) {
+  if (ws.readyState === ws.OPEN) ws.send(JSON.stringify(data));
+}
+function broadcast(room, data, exceptId) {
+  for (const p of room.players.values()) if (p.id !== exceptId) send(p.ws, data);
+}
+function leave(ws) {
+  const p = ws.player;
+  if (!p) return;
+  const room = rooms.get(p.room);
+  ws.player = null;
+  if (!room) return;
+  room.players.delete(p.id);
+  broadcast(room, { type: 'playerLeft', id: p.id, count: room.players.size });
+  if (room.players.size === 0) rooms.delete(p.room);
+}
+
+wss.on('connection', (ws) => {
+  ws.isAlive = true;
+  ws.on('pong', () => { ws.isAlive = true; });
+  ws.on('message', (raw) => {
+    let data;
+    try { data = JSON.parse(raw.toString()); } catch (_) { return; }
+    if (!data || typeof data.type !== 'string') return;
+
+    if (data.type === 'join') {
+      if (ws.player) return;
+      const roomCode = String(data.room || '').toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 8);
+      if (roomCode.length < 4) { send(ws, { type: 'error', message: 'Otaq kodu yanlışdır.' }); return; }
+      let room = rooms.get(roomCode);
+      if (!room) { room = { players: new Map() }; rooms.set(roomCode, room); }
+      if (room.players.size >= MAX_PLAYERS) { send(ws, { type: 'error', message: 'Otaq doludur (4/4).' }); return; }
+      // Give each player a distinct nearby spawn point; otherwise everyone stacks at (0, 4).
+      const slot = room.players.size;
+      const player = { id: crypto.randomUUID(), room: roomCode, name: safeName(data.name), x: (slot - (MAX_PLAYERS - 1) / 2) * 2.8, z: 4, rot: 0, ws };
+      ws.player = player;
+      const existing = [...room.players.values()].map(publicPlayer);
+      room.players.set(player.id, player);
+      send(ws, { type: 'joined', id: player.id, room: roomCode, count: room.players.size, players: existing });
+      broadcast(room, { type: 'snapshot', player: publicPlayer(player), count: room.players.size }, player.id);
+      return;
+    }
+
+    const player = ws.player;
+    if (!player) return;
+    if (data.type === 'move') {
+      const x = Number(data.x), z = Number(data.z), rot = Number(data.rot);
+      if (!Number.isFinite(x) || !Number.isFinite(z) || !Number.isFinite(rot)) return;
+      player.x = Math.max(-285, Math.min(285, x));
+      player.z = Math.max(-285, Math.min(285, z));
+      player.rot = Math.max(-Math.PI * 4, Math.min(Math.PI * 4, rot));
+      const room = rooms.get(player.room);
+      if (room) broadcast(room, { type: 'snapshot', player: publicPlayer(player), count: room.players.size }, player.id);
+    }
+  });
+  ws.on('close', () => leave(ws));
+  ws.on('error', () => leave(ws));
+});
+
+const heartbeat = setInterval(() => {
+  for (const ws of wss.clients) {
+    if (!ws.isAlive) { ws.terminate(); continue; }
+    ws.isAlive = false;
+    ws.ping();
+  }
+}, 30000);
+wss.on('close', () => clearInterval(heartbeat));
+server.listen(PORT, '0.0.0.0', () => {
+  console.log(`Medieval Survival multiplayer server listening on port ${PORT}`);
+});
